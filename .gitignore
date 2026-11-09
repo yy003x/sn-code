@@ -1,0 +1,10 @@
+/build/
+/.artifacts/
+.env
+.DS_Store
+*.log
+*.test
+/coverage.out
+.idea/
+.vscode/
+.hycode/

@@ -109,13 +109,43 @@ type Tool struct {
 }
 
 type Event struct {
-	Type       string          `json:"type"`
-	Text       string          `json:"text,omitempty"`
-	Message    *Message        `json:"message,omitempty"`
-	ToolCallID string          `json:"toolCallId,omitempty"`
-	ToolName   string          `json:"toolName,omitempty"`
-	Arguments  json.RawMessage `json:"arguments,omitempty"`
-	Error      string          `json:"error,omitempty"`
+	SchemaVersion int             `json:"schemaVersion,omitempty"`
+	Result        *Result         `json:"result,omitempty"`
+	Usage         *Usage          `json:"usage,omitempty"`
+	Type          string          `json:"type"`
+	Text          string          `json:"text,omitempty"`
+	Message       *Message        `json:"message,omitempty"`
+	ToolCallID    string          `json:"toolCallId,omitempty"`
+	ToolName      string          `json:"toolName,omitempty"`
+	Arguments     json.RawMessage `json:"arguments,omitempty"`
+	Error         string          `json:"error,omitempty"`
+}
+
+type Result struct {
+	Status     string `json:"status"`
+	SessionID  string `json:"sessionId,omitempty"`
+	StopReason string `json:"stopReason,omitempty"`
+	Usage      Usage  `json:"usage"`
+	Error      *Error `json:"error,omitempty"`
+}
+
+func (u *Usage) Add(v Usage) {
+	u.Input += v.Input
+	u.Output += v.Output
+	u.CacheRead += v.CacheRead
+	u.CacheWrite += v.CacheWrite
+	u.TotalTokens += v.TotalTokens
+}
+
+func Terminal(sessionID, stop string, usage Usage, err error) Event {
+	r := &Result{Status: "success", SessionID: sessionID, StopReason: stop, Usage: usage, Error: ErrorInfo(err, "agent")}
+	if r.Error != nil {
+		r.Status = "failed"
+		if r.Error.Code == "cancelled" {
+			r.Status = "cancelled"
+		}
+	}
+	return Event{Type: "result", SchemaVersion: 1, Result: r}
 }
 
 type Emit func(Event)

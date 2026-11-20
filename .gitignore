@@ -1,4 +1,5 @@
 /build/
+/release/
 /.artifacts/
 .env
 .DS_Store
@@ -7,4 +8,4 @@
 /coverage.out
 .idea/
 .vscode/
-.hycode/
+.sn/agents/

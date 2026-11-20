@@ -2,9 +2,9 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"unicode"
@@ -15,10 +15,12 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/yy003x/hycode/internal/agent"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/auth"
-	"github.com/yy003x/hycode/internal/session"
+	"github.com/yy003x/sn-code/internal/agent"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/auth"
+	"github.com/yy003x/sn-code/internal/config"
+	"github.com/yy003x/sn-code/internal/session"
+	"github.com/yy003x/sn-code/internal/tools"
 )
 
 var accent = lipgloss.NewStyle().Foreground(lipgloss.Color("75"))
@@ -27,7 +29,13 @@ var failure = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 
 type choice struct{ label, value string }
 type taskDone struct{ err error }
+type permissionRequest struct {
+	info  tools.Permission
+	reply chan bool
+}
 type model struct {
+	steering       chan string
+	approved       map[string]bool
 	ctx            context.Context
 	agent          *agent.Session
 	input          textarea.Model
@@ -47,9 +55,10 @@ type model struct {
 	mcpNames       []string
 	lastRole       string
 	workers        sync.WaitGroup
+	permission     *permissionRequest
 }
 
-func Run(ctx context.Context, a *agent.Session, prompt string, mcpNames []string) error {
+func Run(ctx context.Context, a *agent.Session, prompt string, mcpNames []string, pickSession bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	input := textarea.New()
@@ -63,6 +72,25 @@ func Run(ctx context.Context, a *agent.Session, prompt string, mcpNames []string
 	input.Focus()
 	m := &model{ctx: ctx, agent: a, input: input, view: viewport.New(80, 16), width: 80, height: 24, initial: prompt, mcpNames: mcpNames, status: "就绪"}
 	m.restoreTranscript()
+	if pickSession {
+		m.submit("/resume")
+	}
+	m.approved = make(map[string]bool)
+	a.Tools.Confirm = func(ctx context.Context, info tools.Permission) bool {
+		r := permissionRequest{info, make(chan bool, 1)}
+		select {
+		case m.events <- r:
+		case <-ctx.Done():
+			return false
+		}
+		select {
+		case allowed := <-r.reply:
+			return allowed
+		case <-ctx.Done():
+			return false
+		}
+	}
+	defer func() { a.Tools.Confirm = nil }()
 	for _, warning := range a.Resources.Warnings {
 		m.line("提示", warning)
 	}
@@ -118,7 +146,7 @@ func (m *model) restoreTranscript() {
 		if message.Role == "user" {
 			m.line("你", message.Text())
 		} else if message.Role == "assistant" && message.Text() != "" {
-			m.line("Hycode", message.Text())
+			m.line("sn-code", message.Text())
 		}
 	}
 	m.refresh(true)
@@ -154,14 +182,25 @@ func (m *model) start(label string, work func(context.Context, ai.Emit) error) t
 
 func (m *model) prompt(text string) tea.Cmd {
 	m.line("你", text)
+	steering := make(chan string, 32)
+	m.steering = steering
 	return m.start("模型处理中 · Esc/Ctrl+C 中断", func(ctx context.Context, emit ai.Emit) error {
-		_, err := m.agent.Run(ctx, text, emit)
+		_, err := m.agent.RunInteractive(ctx, text, emit, steering)
 		return err
 	})
 }
 
 func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
+	case permissionRequest:
+		if m.approved[msg.info.Tool] {
+			msg.reply <- true
+			return m, waitEvent(m.events)
+		}
+		m.permission = &msg
+		m.line("工具授权 · "+msg.info.Tool, msg.info.Reason+"\n"+string(msg.info.Arguments))
+		m.status = "y 允许本次 · a 本会话允许此工具 · n 拒绝 · Esc 中断"
+		return m, waitEvent(m.events)
 	case tea.WindowSizeMsg:
 		m.width = max(20, msg.Width)
 		m.height = max(12, msg.Height)
@@ -171,6 +210,7 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.refresh(true)
 		return m, nil
 	case taskDone:
+		m.permission = nil
 		m.busy = false
 		m.cancel()
 		m.cancel = nil
@@ -180,15 +220,27 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.line("错误", msg.err.Error())
 			m.status = "已停止"
 		}
+		var pending []string
+		for len(m.steering) > 0 {
+			pending = append(pending, <-m.steering)
+		}
+		m.steering = nil
 		if m.quitting {
 			return m, tea.Quit
+		}
+		if len(pending) > 0 {
+			text := strings.Join(pending, "\n\n")
+			if msg.err == nil {
+				return m, m.prompt(text)
+			}
+			m.input.SetValue(strings.TrimSpace(text + "\n" + m.input.Value()))
 		}
 		return m, nil
 	case ai.Event:
 		switch msg.Type {
 		case "text_delta":
 			if m.lastRole != "assistant" {
-				m.transcript.WriteString("\nHycode\n")
+				m.transcript.WriteString("\nsn-code\n")
 				m.lastRole = "assistant"
 			}
 			m.transcript.WriteString(safe(msg.Text))
@@ -225,6 +277,18 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitEvent(m.events)
 	case tea.KeyMsg:
+		if m.permission != nil && (msg.String() == "y" || msg.String() == "a" || msg.String() == "n") {
+			if msg.String() == "a" {
+				if m.approved == nil {
+					m.approved = make(map[string]bool)
+				}
+				m.approved[m.permission.info.Tool] = true
+			}
+			m.permission.reply <- msg.String() != "n"
+			m.permission = nil
+			m.status = "处理中 · Esc 中断"
+			return m, nil
+		}
 		if msg.String() == "ctrl+c" || msg.String() == "esc" {
 			if m.busy {
 				m.cancel()
@@ -260,6 +324,24 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.busy {
+			if m.steering != nil && m.permission == nil {
+				if msg.String() == "enter" {
+					text := strings.TrimSpace(m.input.Value())
+					if text != "" {
+						select {
+						case m.steering <- text:
+							m.line("追加输入", text)
+							m.input.Reset()
+						default:
+							m.status = "追加输入已满，请等待当前回合"
+						}
+					}
+					return m, nil
+				}
+				var cmd tea.Cmd
+				m.input, cmd = m.input.Update(msg)
+				return m, cmd
+			}
 			return m, nil
 		}
 		if m.selector != "" {
@@ -288,6 +370,7 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 						m.result(err)
 					} else {
 						m.restoreTranscript()
+						clear(m.approved)
 						m.line("会话", m.agent.Store.Header.ID)
 					}
 				}
@@ -379,6 +462,27 @@ Enter 发送 · Alt+Enter/Ctrl+J 换行 · Tab 补全命令
 ↑↓ 输入历史 · PgUp/PgDn 滚动 · Esc/Ctrl+C 中断 · Ctrl+D 退出`
 
 func (m *model) submit(input string) tea.Cmd {
+	if cmd, ok := strings.CutPrefix(input, "!"); ok {
+		if strings.TrimSpace(cmd) == "" {
+			return nil
+		}
+		m.line("命令", cmd)
+		return m.start("执行 shell · Esc 中断", func(ctx context.Context, emit ai.Emit) error {
+			args, err := json.Marshal(map[string]string{"command": cmd})
+			if err != nil {
+				return err
+			}
+			result := m.agent.Tools.Run(ctx, ai.Block{ID: session.ID(), Name: "bash", Arguments: args})
+			emit.Send(ai.Event{Type: "notice", Text: result.Text()})
+			if err := m.agent.Store.AddMessage(ai.Text("user", fmt.Sprintf("I ran this command:\n$ %s\n%s", cmd, result.Text()))); err != nil {
+				return err
+			}
+			if result.IsError {
+				return fmt.Errorf("shell command failed")
+			}
+			return nil
+		})
+	}
 	if !strings.HasPrefix(input, "/") || strings.HasPrefix(input, "/skill:") {
 		return m.prompt(input)
 	}
@@ -410,6 +514,7 @@ func (m *model) submit(input string) tea.Cmd {
 			m.result(err)
 		} else {
 			m.transcript.Reset()
+			clear(m.approved)
 			m.line("会话", "已新建")
 		}
 	case "/resume":
@@ -417,15 +522,20 @@ func (m *model) submit(input string) tea.Cmd {
 			if err := m.agent.Resume(args); err != nil {
 				m.result(err)
 			} else {
+				clear(m.approved)
 				m.restoreTranscript()
 			}
 			break
 		}
-		list, err := session.List(m.agent.Config.Dir, m.agent.Config.CWD)
+		scan, err := session.Scan(m.agent.Config.Dir, m.agent.Config.CWD)
 		if err != nil {
 			m.result(err)
 			break
 		}
+		for _, issue := range scan.Issues {
+			m.line("会话警告", issue.Path+": "+issue.Error)
+		}
+		list := scan.Sessions
 		if len(list) == 0 {
 			m.line("会话", "当前目录没有历史会话")
 			break
@@ -468,7 +578,7 @@ func (m *model) submit(input string) tea.Cmd {
 		}
 		m.line("Skills", strings.Join(names, "\n"))
 	case "/mcp":
-		m.line("MCP", fmt.Sprintf("已连接: %s\n配置: %s/mcp.json 和项目 .hycode/mcp.json\n修改 MCP 配置后重新启动 hycode。", strings.Join(m.mcpNames, ", "), m.agent.Config.Dir))
+		m.line("MCP", fmt.Sprintf("已连接: %s\n配置: %s/mcp.json 和项目 .sn/agents/mcp.json\n修改 MCP 配置后重新启动 sn-code。", strings.Join(m.mcpNames, ", "), m.agent.Config.Dir))
 	case "/session":
 		m.line("会话", m.agent.Store.Header.ID+"\n"+m.agent.Store.Path)
 	case "/name":
@@ -521,7 +631,7 @@ func (m *model) submit(input string) tea.Cmd {
 				return err
 			})
 		}
-		if len(parts) != 2 || !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString(parts[1]) {
+		if len(parts) != 2 || !config.ValidEnvName(parts[1]) {
 			m.line("错误", "用法: /login provider ENV_NAME；不要在输入框粘贴密钥")
 			break
 		}
@@ -542,7 +652,7 @@ func (m *model) submit(input string) tea.Cmd {
 }
 
 func (m *model) View() string {
-	header := accent.Render("hycode") + "  " + safe(m.agent.Model.Selector()) + "  " + muted.Render(m.agent.Config.CWD)
+	header := accent.Render("sn-code") + "  " + safe(m.agent.Model.Selector()) + "  " + muted.Render(m.agent.Config.CWD+" · "+m.agent.Tools.Mode)
 	content := m.view.View()
 	if m.selector != "" {
 		items := m.filtered()

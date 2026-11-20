@@ -1,11 +1,11 @@
-# Hycode
+# sn-code
 
 独立的 Go 编程 AI 工具，以固定 Pi 源码基线为行为参考，见 UPSTREAM.md。
 遇到具体 Go 移植问题可参考 mozi-code，不整体搬入它的其他产品和服务层。
-不导入 hycli 或 sn-runtime，不读取它们的配置、认证、数据库或会话。
-TUI、print 和 JSON 复用 internal/agent 的同一个 AgentSession，不建立第二套循环。
+独立管理配置、认证和会话。用户显式指定旧编程会话文件时，导入命令只读转换。
+TUI、ACP、print 和 JSON 复用 internal/agent 的同一个 AgentSession，不建立第二套循环。
 核心运行不依赖 Node；TS 扩展兼容、完整 Pi RPC/SDK、server 本期不实现。
-用户目录为 ~/.hycode/agent，可由 HYCODE_CODING_AGENT_DIR 覆盖。
+用户目录为 ~/.sn/agents，可由 SN_CODE_AGENT_DIR 覆盖。
 项目 MCP 必须显式信任；凭据只归本产品所有，不进入源码、日志或发布包。
 
 源码修改使用文件编辑工具；不要修改其他仓库，不提交或推送，除非用户要求。

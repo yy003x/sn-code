@@ -1,4 +1,4 @@
-module github.com/yy003x/hycode
+module github.com/yy003x/sn-code
 
 go 1.26.0
 

@@ -22,8 +22,8 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/santhosh-tekuri/jsonschema/v5"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/config"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/config"
 )
 
 const MaxOutput = 50 * 1024
@@ -33,10 +33,13 @@ type entry struct {
 	tool   ai.Tool
 	schema *jsonschema.Schema
 	run    Handler
+	policy Policy
 }
 type Registry struct {
 	CWD       string
 	OutputDir string
+	Mode      string
+	Confirm   Confirm
 	entries   map[string]entry
 }
 
@@ -49,22 +52,38 @@ func New(cwd, outputDir string) (*Registry, error) {
 	}{
 		{"read", "Read a text file or image. Text defaults to 2000 lines / 50 KiB. offset is 1-based; continue reading with offset/limit.", `{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}`, []string{"path"}, r.read},
 		{"write", "Write complete content to a file, creating parent directories. Read existing files before replacing them.", `{"path":{"type":"string"},"content":{"type":"string"}}`, []string{"path", "content"}, r.write},
-		{"edit", "Replace one unique exact occurrence of oldText with newText. Fails when missing or ambiguous; read the file first.", `{"path":{"type":"string"},"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}}`, []string{"path", "oldText", "newText"}, r.edit},
+		{"edit", "Apply exact replacements against the original file. Supply oldText/newText or an edits array of non-overlapping replacements. Read first; ambiguous matches fail. Preserves BOM and line endings; returns a change preview.", `{"path":{"type":"string"},"oldText":{"type":"string","minLength":1},"newText":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}}`, []string{"path"}, r.edit},
 		{"bash", "Execute a shell command in the working directory. timeout is seconds (default 120). On truncation, full output is saved to a file.", `{"command":{"type":"string","minLength":1},"timeout":{"type":"number","exclusiveMinimum":0,"maximum":3600}}`, []string{"command"}, r.bash},
-		{"grep", "Search file contents with a regular expression. Returns file:line:text. Skips .git and node_modules. Output is bounded.", `{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"limit":{"type":"integer","minimum":1}}`, []string{"pattern"}, r.grep},
-		{"find", "Find paths matching a glob pattern, including **. Skips .git and node_modules.", `{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}`, []string{"pattern"}, r.find},
+		{"grep", "Search file contents with a regular expression. Returns file:line:text. Honors Git ignore rules, skips .git and node_modules. Output is bounded.", `{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"limit":{"type":"integer","minimum":1}}`, []string{"pattern"}, r.grep},
+		{"find", "Find paths matching a glob pattern, including **. Honors Git ignore rules, skips .git and node_modules.", `{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}`, []string{"pattern"}, r.find},
 		{"ls", "List directory entries including hidden files. Directories have a trailing slash.", `{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}`, nil, r.ls},
 	}
 	for _, d := range definitions {
 		var props any
-		_ = json.Unmarshal([]byte(d.properties), &props)
-		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": d.required, "additionalProperties": false})
-		if d.required == nil {
-			schema = []byte(`{"type":"object","properties":` + d.properties + `,"additionalProperties":false}`)
+		if err := json.Unmarshal([]byte(d.properties), &props); err != nil {
+			return nil, fmt.Errorf("tool %s schema: %w", d.name, err)
+		}
+		// 省略空 required 键，避免序列化成 JSON null 破坏 schema。
+		shape := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+		if d.required != nil {
+			shape["required"] = d.required
+		}
+		schema, err := json.Marshal(shape)
+		if err != nil {
+			return nil, err
+		}
+		if d.name == "edit" {
+			var shape map[string]any
+			_ = json.Unmarshal(schema, &shape)
+			shape["oneOf"] = []any{map[string]any{"required": []string{"oldText", "newText"}, "not": map[string]any{"required": []string{"edits"}}}, map[string]any{"required": []string{"edits"}, "not": map[string]any{"anyOf": []any{map[string]any{"required": []string{"oldText"}}, map[string]any{"required": []string{"newText"}}}}}}
+			schema, _ = json.Marshal(shape)
 		}
 		if err := r.Add(ai.Tool{Name: d.name, Description: d.description, Parameters: schema}, d.run); err != nil {
 			return nil, err
 		}
+		e := r.entries[d.name]
+		e.policy = builtinPolicy(d.name)
+		r.entries[d.name] = e
 	}
 	return r, nil
 }
@@ -82,7 +101,7 @@ func (r *Registry) Add(t ai.Tool, run Handler) error {
 	if err != nil {
 		return fmt.Errorf("tool %s schema: %w", t.Name, err)
 	}
-	r.entries[t.Name] = entry{t, s, run}
+	r.entries[t.Name] = entry{t, s, run, Policy{"write_external", "high"}}
 	return nil
 }
 
@@ -124,6 +143,9 @@ func (r *Registry) Run(ctx context.Context, call ai.Block) ai.Message {
 		}
 		if err == nil {
 			err = ctx.Err()
+		}
+		if err == nil {
+			err = r.authorize(ctx, e, call.ID, call.Arguments)
 		}
 		if err == nil {
 			result.Content, err = e.run(ctx, call.Arguments)
@@ -239,17 +261,17 @@ func (r *Registry) write(ctx context.Context, raw json.RawMessage) ([]ai.Block, 
 		return nil, err
 	}
 	path := r.path(a.Path)
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(path, []byte(a.Content), 0644); err != nil {
+	if err := atomicWrite(ctx, path, []byte(a.Content), nil, false); err != nil {
 		return nil, err
 	}
 	return text(fmt.Sprintf("Wrote %d bytes to %s", len(a.Content), a.Path)), nil
 }
 
 func (r *Registry) edit(ctx context.Context, raw json.RawMessage) ([]ai.Block, error) {
-	var a struct{ Path, OldText, NewText string }
+	var a struct {
+		Path, OldText, NewText string
+		Edits                  []replacement
+	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return nil, err
 	}
@@ -258,23 +280,17 @@ func (r *Registry) edit(ctx context.Context, raw json.RawMessage) ([]ai.Block, e
 	if err != nil {
 		return nil, err
 	}
-	if bytes.IndexByte(b, 0) >= 0 {
-		return nil, fmt.Errorf("cannot edit a binary file")
+	if len(a.Edits) == 0 {
+		a.Edits = []replacement{{a.OldText, a.NewText}}
 	}
-	content := string(b)
-	count := strings.Count(content, a.OldText)
-	if count != 1 {
-		return nil, fmt.Errorf("oldText occurs %d times; supply exact text with enough surrounding context", count)
-	}
-	if err = ctx.Err(); err != nil {
+	next, diff, err := applyEdits(b, a.Edits)
+	if err != nil {
 		return nil, err
 	}
-	next := strings.Replace(content, a.OldText, a.NewText, 1)
-	if err = os.WriteFile(path, []byte(next), 0644); err != nil {
+	if err = atomicWrite(ctx, path, next, b, true); err != nil {
 		return nil, err
 	}
-	line := 1 + strings.Count(content[:strings.Index(content, a.OldText)], "\n")
-	return text(fmt.Sprintf("Edited %s at line %d", a.Path, line)), nil
+	return text(fmt.Sprintf("Edited %s\n%s", a.Path, diff)), nil
 }
 
 type outputBuffer struct {
@@ -393,21 +409,6 @@ func (r *Registry) ls(ctx context.Context, raw json.RawMessage) ([]ai.Block, err
 		out.WriteByte('\n')
 	}
 	return text(truncate(out.String())), nil
-}
-
-func walk(ctx context.Context, root string, visit func(string, fs.DirEntry) error) error {
-	return filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		if e.IsDir() && path != root && (e.Name() == ".git" || e.Name() == "node_modules") {
-			return filepath.SkipDir
-		}
-		return visit(path, e)
-	})
 }
 
 var errLimit = errors.New("result limit reached")

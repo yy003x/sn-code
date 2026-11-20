@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/yy003x/hycode/internal/ai"
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 func TestCredentialIsolationPermissionsAndConcurrentUpdates(t *testing.T) {
@@ -20,7 +20,7 @@ func TestCredentialIsolationPermissionsAndConcurrentUpdates(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs <- s.Set(context.Background(), fmt.Sprintf("p%d", i), Credential{Type: "api_key", Key: "${HYCODE_TEST_KEY}"})
+			errs <- s.Set(context.Background(), fmt.Sprintf("p%d", i), Credential{Type: "api_key", Key: "${SN_CODE_TEST_KEY}"})
 		}(i)
 	}
 	wg.Wait()
@@ -38,7 +38,7 @@ func TestCredentialIsolationPermissionsAndConcurrentUpdates(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("permissions: %v %v", info, err)
 	}
-	t.Setenv("HYCODE_TEST_KEY", "local-test-value")
+	t.Setenv("SN_CODE_TEST_KEY", "local-test-value")
 	key, _, err := s.Resolve(context.Background(), ai.Model{Provider: "p0"})
 	if err != nil || key != "local-test-value" {
 		t.Fatal("environment reference not resolved")

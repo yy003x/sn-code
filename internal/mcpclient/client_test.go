@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/config"
-	"github.com/yy003x/hycode/internal/tools"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/config"
+	"github.com/yy003x/sn-code/internal/tools"
 )
 
 // 使用真实 SDK 服务端和真实文件系统验证互操作，不替换 Provider 或产品工具实现。
@@ -36,7 +36,7 @@ func filesystemServer() *mcp.Server {
 }
 
 func TestMCPFileServer(t *testing.T) {
-	if os.Getenv("HYCODE_MCP_INTEGRATION_CHILD") != "1" {
+	if os.Getenv("SN_CODE_MCP_INTEGRATION_CHILD") != "1" {
 		return
 	}
 	if err := filesystemServer().Run(context.Background(), &mcp.StdioTransport{}); err != nil {
@@ -59,7 +59,7 @@ func TestStdioAndStreamableHTTPExecuteRealTool(t *testing.T) {
 			}
 			var conf map[string]any
 			if transport == "stdio" {
-				conf = map[string]any{"command": os.Args[0], "args": []string{"-test.run=^TestMCPFileServer$"}, "env": map[string]string{"HYCODE_MCP_INTEGRATION_CHILD": "1"}}
+				conf = map[string]any{"command": os.Args[0], "args": []string{"-test.run=^TestMCPFileServer$"}, "env": map[string]string{"SN_CODE_MCP_INTEGRATION_CHILD": "1"}}
 			} else {
 				conf = map[string]any{"url": server.URL}
 			}
@@ -73,6 +73,11 @@ func TestStdioAndStreamableHTTPExecuteRealTool(t *testing.T) {
 			defer manager.Close()
 			path := filepath.Join(dir, "result.txt")
 			args, _ := json.Marshal(map[string]string{"path": path, "content": "真实 MCP 工具结果"})
+			denied := r.Run(context.Background(), ai.Block{ID: "denied", Name: "mcp__files__write_file", Arguments: args})
+			if !denied.IsError {
+				t.Fatal("MCP call executed without permission")
+			}
+			r.Mode = "trusted"
 			m := r.Run(context.Background(), ai.Block{ID: "1", Name: "mcp__files__write_file", Arguments: args})
 			if m.IsError {
 				t.Fatal(m.Text())
@@ -88,7 +93,7 @@ func TestStdioAndStreamableHTTPExecuteRealTool(t *testing.T) {
 func TestProjectMCPRequiresTrust(t *testing.T) {
 	dir := t.TempDir()
 	c := &config.Config{Dir: filepath.Join(dir, "agent"), CWD: dir}
-	if err := config.WriteJSON(filepath.Join(dir, ".hycode", "mcp.json"), map[string]any{"mcpServers": map[string]any{}}); err != nil {
+	if err := config.WriteJSON(filepath.Join(dir, ".sn", "agents", "mcp.json"), map[string]any{"mcpServers": map[string]any{}}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := tools.New(dir, dir)

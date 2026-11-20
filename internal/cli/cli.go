@@ -8,30 +8,36 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/yy003x/hycode/internal/agent"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/auth"
-	"github.com/yy003x/hycode/internal/config"
-	"github.com/yy003x/hycode/internal/mcpclient"
-	"github.com/yy003x/hycode/internal/session"
-	"github.com/yy003x/hycode/internal/tui"
+	"github.com/yy003x/sn-code/internal/acp"
+	"github.com/yy003x/sn-code/internal/agent"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/auth"
+	"github.com/yy003x/sn-code/internal/buildinfo"
+	"github.com/yy003x/sn-code/internal/config"
+	"github.com/yy003x/sn-code/internal/diagnostic"
+	"github.com/yy003x/sn-code/internal/mcpclient"
+	"github.com/yy003x/sn-code/internal/session"
+	"github.com/yy003x/sn-code/internal/tools"
+	"github.com/yy003x/sn-code/internal/tui"
 	"golang.org/x/term"
 )
 
-var Version = "0.1.0"
-
-const help = `hycode - AI coding assistant (Go)
+const help = `sn-code - AI coding assistant (Go)
 
 Usage:
-  hycode [options] [prompt...]       Interactive TUI
-  hycode --print [options] <prompt>  Run a task and print the final answer
-  hycode --mode json <prompt>        Stream newline-delimited JSON events
-  hycode auth login|status|logout [provider]
-  hycode sessions                    List sessions for the current directory
+  sn-code [options] [prompt...]       Interactive TUI
+  sn-code --print [options] <prompt>  Run a task and print the final answer
+  sn-code --mode json <prompt>        Stream newline-delimited JSON events
+  sn-code acp [--model provider/id]   Serve editors over ACP v1 stdio
+  sn-code auth login|status|logout [provider]
+  sn-code sessions                    List sessions for the current directory
+  sn-code sessions import <path>      Import a historical Runtime coding session
+  sn-code sessions repair <path> [--apply]  Preview/apply tail repair with backup
+  sn-code doctor [--json] [--model <id>] [--cwd <dir>]  Offline readiness checks
 
 Options:
   -p, --print                   Noninteractive task; stdin can provide the prompt
@@ -42,6 +48,13 @@ Options:
   --thinking <level>             off|minimal|low|medium|high|xhigh|max
   --max-tokens <n>               Maximum model output tokens
   --max-turns <n>                Maximum model turns per task (default 64)
+  --max-tool-calls <n>           Tool call budget per task (default 100)
+  --timeout <duration>          Task deadline (default 30m)
+  --model-timeout <duration>    Model call deadline including retries (default 10m)
+  --idle-timeout <duration>     Provider stream idle limit (default 90s)
+  --attempts <n>                Model attempts before output (default 3, max 10)
+  --permissions <mode>         read-only|workspace|confirm|trusted (default workspace)
+  --diagnostics                Record request metadata, without conversation content
   -c, --continue                 Resume the most recent session in this directory
   -r, --resume <path-or-id>       Resume a session
   --session <path-or-id>         Same as --resume
@@ -58,8 +71,8 @@ Options:
   -h, --help                    Show this help
   -v, --version                 Show product version
 
-Configuration: ~/.hycode/agent, overridden by HYCODE_CODING_AGENT_DIR.
-Models/auth/sessions are owned by hycode. It does not read ~/.sn or ~/.pi.
+Configuration: ~/.sn/agents, overridden by SN_CODE_AGENT_DIR.
+Models/auth/sessions are owned by sn-code. Configuration is separate from sn-cli profiles.
 TUI: /model /resume /compact /skills /mcp /login /help. Ctrl+C cancels a task.
 TS extensions, npm packages and the complete Pi RPC/SDK protocol are deferred.
 `
@@ -70,10 +83,14 @@ type options struct {
 	model, provider, thinking, resume, cwd, system, append, tools, filter       string
 	maxTokens, maxTurns                                                         int
 	prompts                                                                     []string
+	permissions                                                                 string
+	maxToolCalls, attempts                                                      int
+	timeout, modelTimeout, idleTimeout                                          time.Duration
+	diagnostics                                                                 bool
 }
 
 func parse(args []string) (options, error) {
-	o := options{maxTurns: 64}
+	o := options{maxTurns: 64, maxToolCalls: 100, attempts: 3, permissions: "workspace", timeout: 30 * time.Minute, modelTimeout: 10 * time.Minute, idleTimeout: 90 * time.Second}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -113,7 +130,7 @@ func parse(args []string) (options, error) {
 			o.trust = true
 		case "-c", "--continue":
 			o.cont = true
-		case "--model":
+		case "--model", "--profile":
 			o.model, err = next()
 		case "--provider":
 			o.provider, err = next()
@@ -132,7 +149,32 @@ func parse(args []string) (options, error) {
 			o.append, err = next()
 		case "--tools":
 			o.tools, err = next()
-		case "--max-tokens", "--max-turns":
+		case "--permissions":
+			o.permissions, err = next()
+			if err == nil && !tools.ValidMode(o.permissions) {
+				err = fmt.Errorf("permissions must be read-only, workspace, confirm or trusted")
+			}
+		case "--diagnostics":
+			o.diagnostics = true
+		case "--timeout", "--model-timeout", "--idle-timeout":
+			var value string
+			value, err = next()
+			if err == nil {
+				var d time.Duration
+				d, err = time.ParseDuration(value)
+				if err == nil && d <= 0 {
+					err = fmt.Errorf("%s requires a positive duration", name)
+				}
+				switch name {
+				case "--timeout":
+					o.timeout = d
+				case "--model-timeout":
+					o.modelTimeout = d
+				default:
+					o.idleTimeout = d
+				}
+			}
+		case "--max-tokens", "--max-turns", "--max-tool-calls", "--attempts":
 			var s string
 			s, err = next()
 			if err == nil {
@@ -141,8 +183,15 @@ func parse(args []string) (options, error) {
 					err = fmt.Errorf("%s requires a positive integer", name)
 				} else if name == "--max-tokens" {
 					o.maxTokens = n
-				} else {
+				} else if name == "--max-turns" {
 					o.maxTurns = n
+				} else if name == "--max-tool-calls" {
+					o.maxToolCalls = n
+				} else {
+					o.attempts = n
+					if n > 10 {
+						err = fmt.Errorf("--attempts cannot exceed 10")
+					}
 				}
 			}
 		case "--mode":
@@ -185,14 +234,77 @@ func parse(args []string) (options, error) {
 	return o, nil
 }
 
-func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.Writer) error {
+func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.Writer) (runErr error) {
+	if len(args) > 0 && args[0] == "acp" {
+		selector := ""
+		if len(args) == 2 && args[1] == "--help" {
+			_, err := fmt.Fprintln(stdout, "Usage: sn-code acp [--model provider/id]")
+			return err
+		}
+		if len(args) > 1 {
+			if len(args) != 3 || (args[1] != "--model" && args[1] != "--profile") {
+				return fmt.Errorf("usage: sn-code acp [--model provider/id]")
+			}
+			selector = args[2]
+		}
+		return acp.NewServer(stdout, acp.Options{Version: buildinfo.Version, Factory: acp.Factory(selector)}).Serve(ctx, stdin)
+	}
+	terminalEmitted := false
+	wantsJSON := false
+	for i, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--mode=json" || (arg == "--mode" && i+1 < len(args) && args[i+1] == "json") {
+			wantsJSON = true
+		}
+	}
+	defer func() {
+		if wantsJSON && runErr != nil && !terminalEmitted {
+			e := ai.Terminal("", "", ai.Usage{}, runErr)
+			e.Result.Error.Phase = "startup"
+			_ = json.NewEncoder(stdout).Encode(e)
+		}
+	}()
+	if len(args) > 0 && args[0] == "doctor" {
+		return doctor(args[1:], stdout)
+	}
 	if len(args) > 0 && args[0] == "auth" {
 		return runAuth(ctx, args[1:], stdout)
 	}
 	if len(args) > 0 && args[0] == "update" {
-		return fmt.Errorf("hycode is installed from Go source; update the checkout and run make install")
+		return fmt.Errorf("sn-code is installed from Go source; update the checkout and run make install")
 	}
 	if len(args) > 0 && args[0] == "sessions" {
+		if len(args) > 1 && args[1] == "import" {
+			if len(args) != 3 {
+				return fmt.Errorf("usage: sn-code sessions import <runtime-session.jsonl>")
+			}
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			c, err := config.Load(cwd)
+			if err != nil {
+				return err
+			}
+			path, err := session.ImportRuntime(c.Dir, config.ExpandPath(args[2]), c.Select)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(stdout).Encode(map[string]string{"path": path})
+		}
+		if len(args) > 1 {
+			// 单独的 --apply 不是合法路径；漏写 path 时直接给出用法错误。
+			if args[1] != "repair" || len(args) < 3 || len(args) > 4 || (len(args) == 3 && args[2] == "--apply") || (len(args) == 4 && args[3] != "--apply") {
+				return fmt.Errorf("usage: sn-code sessions repair <path> [--apply]")
+			}
+			result, err := session.Repair(config.ExpandPath(args[2]), len(args) == 4)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(stdout).Encode(result)
+		}
 		cwd, err := os.Getwd()
 		if err != nil {
 			return err
@@ -201,7 +313,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		if err != nil {
 			return err
 		}
-		list, err := session.List(dir, cwd)
+		list, err := session.Scan(dir, cwd)
 		if err != nil {
 			return err
 		}
@@ -212,7 +324,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		return err
 	}
 	if o.version {
-		_, err = fmt.Fprintln(stdout, Version)
+		_, err = fmt.Fprintln(stdout, buildinfo.Version)
 		return err
 	}
 	if o.help {
@@ -260,13 +372,21 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		o.model = o.provider + "/" + o.model
 	}
 	store := session.New(c.Dir, c.CWD, !o.noSession)
-	if o.cont || o.resume != "" {
+	pickSession := o.resume == "list"
+	if pickSession && (o.print || !term.IsTerminal(int(stdin.Fd()))) {
+		return fmt.Errorf("--resume list requires an interactive terminal")
+	}
+	if o.cont || (o.resume != "" && !pickSession) {
 		path := o.resume
 		if o.cont || !strings.ContainsAny(path, "/\\") {
-			list, e := session.List(c.Dir, c.CWD)
+			scan, e := session.Scan(c.Dir, c.CWD)
 			if e != nil {
 				return e
 			}
+			for _, issue := range scan.Issues {
+				fmt.Fprintf(stderr, "session warning: %s: %s\n", issue.Path, issue.Error)
+			}
+			list := scan.Sessions
 			if o.cont {
 				if len(list) == 0 {
 					return fmt.Errorf("no sessions for %s", c.CWD)
@@ -275,7 +395,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 			} else {
 				var matches []string
 				for _, s := range list {
-					if strings.HasPrefix(s.ID, path) {
+					if strings.HasPrefix(s.ID, path) || (s.Name != "" && strings.HasPrefix(s.Name, path)) {
 						matches = append(matches, s.Path)
 					}
 				}
@@ -289,7 +409,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		if err != nil {
 			return err
 		}
-		if store.Header.CWD != c.CWD {
+		if !session.SameDirectory(store.Header.CWD, c.CWD) {
 			store.Close()
 			return fmt.Errorf("session belongs to %s; use --cwd", store.Header.CWD)
 		}
@@ -331,6 +451,31 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 	}
 	a.MaxTurns = o.maxTurns
 	a.MaxTokens = o.maxTokens
+	a.MaxToolCalls = o.maxToolCalls
+	a.Timeout = o.timeout
+	a.Tools.Mode = o.permissions
+	a.Client.Timeout = o.modelTimeout
+	a.Client.IdleTimeout = o.idleTimeout
+	a.Client.MaxAttempts = o.attempts
+	if o.diagnostics {
+		log, e := diagnostic.Open(c.Dir)
+		if e != nil {
+			fmt.Fprintln(stderr, "diagnostics unavailable:", e)
+		} else {
+			defer func() {
+				if err := log.Close(); err != nil {
+					fmt.Fprintln(stderr, "diagnostics close:", err)
+				}
+			}()
+			warned := false
+			a.Client.Observe = func(o ai.Observation) {
+				if err := log.Write(o); err != nil && !warned {
+					warned = true
+					fmt.Fprintln(stderr, "diagnostics write:", err)
+				}
+			}
+		}
+	}
 	a.CustomPrompt, err = promptText(o.system, c.CWD)
 	if err != nil {
 		return err
@@ -361,7 +506,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		}
 	}
 	for _, w := range a.Resources.Warnings {
-		fmt.Fprintln(stderr, "hycode:", w)
+		fmt.Fprintln(stderr, "sn-code:", w)
 	}
 	var prompts []string
 	for _, p := range o.prompts {
@@ -393,7 +538,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		if manager != nil {
 			names = manager.Names
 		}
-		return tui.Run(ctx, a, prompt, names)
+		return tui.Run(ctx, a, prompt, names, pickSession)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return fmt.Errorf("a prompt is required in noninteractive mode")
@@ -404,6 +549,9 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 	emit := func(event ai.Event) {
 		if o.json && outputErr == nil {
 			outputErr = json.NewEncoder(stdout).Encode(event)
+			if event.Type == "result" {
+				terminalEmitted = true
+			}
 			if outputErr != nil {
 				cancel()
 			}
@@ -416,9 +564,6 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		return outputErr
 	}
 	if err != nil {
-		if o.json {
-			_ = json.NewEncoder(stdout).Encode(ai.Event{Type: "error", Error: err.Error()})
-		}
 		return err
 	}
 	if !o.json {
@@ -478,20 +623,20 @@ func runAuth(ctx context.Context, args []string, out io.Writer) error {
 			method := "browser"
 			if len(args) > 2 {
 				if len(args) != 3 || args[2] != "--device" {
-					return fmt.Errorf("usage: hycode auth login openai-codex [--device]")
+					return fmt.Errorf("usage: sn-code auth login openai-codex [--device]")
 				}
 				method = "device"
 			}
 			return store.Login(ctx, method, func(s string) { fmt.Fprintln(out, s) })
 		}
-		if len(args) != 4 || args[2] != "--env" || !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString(args[3]) {
-			return fmt.Errorf("usage: hycode auth login <provider> --env ENV_NAME")
+		if len(args) != 4 || args[2] != "--env" || !config.ValidEnvName(args[3]) {
+			return fmt.Errorf("usage: sn-code auth login <provider> --env ENV_NAME")
 		}
 		if os.Getenv(args[3]) == "" {
 			return fmt.Errorf("environment variable %s is not set", args[3])
 		}
 		return store.Set(ctx, provider, auth.Credential{Type: "api_key", Key: "${" + args[3] + "}"})
 	default:
-		return errors.New("usage: hycode auth login|status|logout [provider]")
+		return errors.New("usage: sn-code auth login|status|logout [provider]")
 	}
 }

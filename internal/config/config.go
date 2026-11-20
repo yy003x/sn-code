@@ -13,13 +13,14 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yy003x/hycode/internal/ai"
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 //go:embed catalog.json
 var catalog []byte
 
 type Settings struct {
+	Profiles        map[string]string `json:"profiles"`
 	DefaultProvider string            `json:"defaultProvider"`
 	DefaultModel    string            `json:"defaultModel"`
 	Thinking        string            `json:"defaultThinkingLevel"`
@@ -41,14 +42,23 @@ type Config struct {
 }
 
 func AgentDir() (string, error) {
-	if dir := os.Getenv("HYCODE_CODING_AGENT_DIR"); dir != "" {
+	if dir := os.Getenv("SN_CODE_AGENT_DIR"); dir != "" {
 		return filepath.Abs(ExpandPath(dir))
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".hycode", "agent"), nil
+	return filepath.Join(home, ".sn", "agents"), nil
+}
+
+func (c *Config) ConfigFiles(name string) []string {
+	user := filepath.Join(c.Dir, name)
+	project := filepath.Join(c.CWD, ".sn", "agents", name)
+	if user == project {
+		return []string{user}
+	}
+	return []string{user, project}
 }
 
 func ExpandPath(path string) string {
@@ -74,7 +84,7 @@ func Load(cwd string) (*Config, error) {
 	}
 	c := &Config{Dir: dir, CWD: cwd}
 	merged := map[string]json.RawMessage{}
-	for _, path := range []string{filepath.Join(dir, "settings.json"), filepath.Join(cwd, ".hycode", "settings.json")} {
+	for _, path := range c.ConfigFiles("settings.json") {
 		var data map[string]json.RawMessage
 		if err := ReadJSON(path, &data); err != nil {
 			return nil, err
@@ -224,6 +234,12 @@ func (c *Config) Select(selector string) (ai.Model, error) {
 	if selector == "" && c.Settings.DefaultModel != "" {
 		selector = c.Settings.DefaultProvider + "/" + c.Settings.DefaultModel
 	}
+	if alias, ok := c.Settings.Profiles[selector]; ok {
+		if alias == "" {
+			return ai.Model{}, fmt.Errorf("empty model for profile %q", selector)
+		}
+		selector = alias
+	}
 	if selector == "" {
 		selector = "openai/gpt-4.1"
 	}
@@ -242,7 +258,7 @@ func (c *Config) Select(selector string) (ai.Model, error) {
 	if len(matches) > 1 {
 		return ai.Model{}, fmt.Errorf("ambiguous model %q; use provider/model", selector)
 	}
-	return ai.Model{}, fmt.Errorf("unknown model %q; run hycode --list-models", selector)
+	return ai.Model{}, fmt.Errorf("unknown model %q; run sn-code --list-models", selector)
 }
 
 func ReadJSON(path string, target any) error {
@@ -272,7 +288,7 @@ func WriteJSON(path string, value any) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".hycode-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".sn-code-*")
 	if err != nil {
 		return err
 	}
@@ -294,6 +310,10 @@ func WriteJSON(path string, value any) error {
 }
 
 var envReference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ValidEnvName 约束可作为凭据引用的环境变量名，CLI 与 TUI 共用同一规则。
+func ValidEnvName(name string) bool { return envNamePattern.MatchString(name) }
 
 func ResolveValue(value string) (string, error) {
 	if strings.HasPrefix(value, "!") {

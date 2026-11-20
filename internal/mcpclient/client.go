@@ -18,9 +18,10 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/config"
-	"github.com/yy003x/hycode/internal/tools"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/buildinfo"
+	"github.com/yy003x/sn-code/internal/config"
+	"github.com/yy003x/sn-code/internal/tools"
 )
 
 type Server struct {
@@ -67,7 +68,7 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func Connect(ctx context.Context, c *config.Config, registry *tools.Registry, trustProject bool) (*Manager, error) {
 	configs := map[string]json.RawMessage{}
-	for i, path := range []string{filepath.Join(c.Dir, "mcp.json"), filepath.Join(c.CWD, ".hycode", "mcp.json")} {
+	for i, path := range c.ConfigFiles("mcp.json") {
 		b, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -172,7 +173,7 @@ func Connect(ctx context.Context, c *config.Config, registry *tools.Registry, tr
 			}
 			transport = &mcp.StreamableClientTransport{Endpoint: s.URL, HTTPClient: &http.Client{Transport: headerTransport{headers, http.DefaultTransport}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, MaxRetries: -1}
 		}
-		client := mcp.NewClient(&mcp.Implementation{Name: "hycode", Version: "0.1.0"}, nil)
+		client := mcp.NewClient(&mcp.Implementation{Name: "sn-code", Version: buildinfo.Version}, nil)
 		client.AddRoots(&mcp.Root{URI: (&url.URL{Scheme: "file", Path: c.CWD}).String(), Name: filepath.Base(c.CWD)})
 		initCtx, cancel := context.WithTimeout(ctx, min(timeout, 30*time.Second))
 		session, err := client.Connect(initCtx, transport, nil)

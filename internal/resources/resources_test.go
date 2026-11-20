@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yy003x/hycode/internal/config"
+	"github.com/yy003x/sn-code/internal/config"
 )
 
 func TestSkillsDiscoveryAndProjectInstructionOrder(t *testing.T) {
@@ -15,10 +15,10 @@ func TestSkillsDiscoveryAndProjectInstructionOrder(t *testing.T) {
 	dir := filepath.Join(home, "agent")
 	cwd := filepath.Join(home, "project")
 	files := map[string]string{
-		filepath.Join(dir, "skills", "demo", "SKILL.md"):              "---\nname: demo\ndescription: A useful task\n---\nRead relative file ./guide.md",
-		filepath.Join(cwd, ".hycode", "skills", "manual", "SKILL.md"): "---\nname: manual\ndescription: Manual only\ndisable-model-invocation: true\n---\nManual body",
-		filepath.Join(home, "AGENTS.md"):                              "PARENT_RULE",
-		filepath.Join(cwd, "AGENTS.md"):                               "PROJECT_RULE",
+		filepath.Join(dir, "skills", "demo", "SKILL.md"):                    "---\nname: demo\ndescription: A useful task\n---\nRead relative file ./guide.md",
+		filepath.Join(cwd, ".sn", "agents", "skills", "manual", "SKILL.md"): "---\nname: manual\ndescription: Manual only\ndisable-model-invocation: true\n---\nManual body",
+		filepath.Join(home, "AGENTS.md"):                                    "PARENT_RULE",
+		filepath.Join(cwd, "AGENTS.md"):                                     "PROJECT_RULE",
 	}
 	for path, content := range files {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

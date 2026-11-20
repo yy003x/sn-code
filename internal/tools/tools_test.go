@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yy003x/hycode/internal/ai"
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 func invoke(r *Registry, name string, args any) ai.Message {
@@ -59,6 +59,7 @@ func TestBashCancellationStopsDescendantsAndKeepsOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.Mode = "trusted"
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	args, _ := json.Marshal(map[string]any{"command": "(sleep 1; printf bad > escaped.txt) & wait"})

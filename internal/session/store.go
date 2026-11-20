@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
-	"github.com/yy003x/hycode/internal/ai"
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 type Header struct {
@@ -184,10 +184,15 @@ func read(path string) (*Store, error) {
 		return nil, err
 	}
 	defer f.Close()
-	r := bufio.NewReader(f)
+	return readFrom(f, path)
+}
+
+func readFrom(input io.Reader, path string) (*Store, error) {
+	r := bufio.NewReader(input)
 	s := &Store{Path: path}
 	line := 0
 	ids := map[string]bool{}
+	var err error
 	for {
 		b, e := r.ReadBytes('\n')
 		if e != nil && e != io.EOF {
@@ -336,8 +341,41 @@ type Info struct {
 	Updated                      time.Time
 }
 
+type Issue struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+type Listing struct {
+	Sessions []Info  `json:"sessions"`
+	Issues   []Issue `json:"issues"`
+}
+
 func List(dir, cwd string) ([]Info, error) {
-	var result []Info
+	result, err := Scan(dir, cwd)
+	if err != nil {
+		return result.Sessions, err
+	}
+	if len(result.Issues) != 0 {
+		return result.Sessions, fmt.Errorf("%d damaged sessions; run sn-code sessions for details", len(result.Issues))
+	}
+	return result.Sessions, nil
+}
+
+// SameDirectory 允许编辑器与终端使用同一目录的不同符号链接路径。
+func SameDirectory(left, right string) bool {
+	if left == right {
+		return true
+	}
+	a, err := os.Stat(left)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(right)
+	return err == nil && os.SameFile(a, b)
+}
+
+func Scan(dir, cwd string) (Listing, error) {
+	result := Listing{Sessions: []Info{}, Issues: []Issue{}}
 	err := filepath.WalkDir(filepath.Join(dir, "sessions"), func(path string, e os.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -350,9 +388,10 @@ func List(dir, cwd string) ([]Info, error) {
 		}
 		s, err := read(path)
 		if err != nil {
-			return err
+			result.Issues = append(result.Issues, Issue{path, err.Error()})
+			return nil
 		}
-		if cwd != "" && s.Header.CWD != cwd {
+		if cwd != "" && !SameDirectory(s.Header.CWD, cwd) {
 			return nil
 		}
 		stat, err := e.Info()
@@ -369,9 +408,9 @@ func List(dir, cwd string) ([]Info, error) {
 				break
 			}
 		}
-		result = append(result, info)
+		result.Sessions = append(result.Sessions, info)
 		return nil
 	})
-	sort.Slice(result, func(i, j int) bool { return result[i].Updated.After(result[j].Updated) })
+	sort.Slice(result.Sessions, func(i, j int) bool { return result.Sessions[i].Updated.After(result.Sessions[j].Updated) })
 	return result, err
 }

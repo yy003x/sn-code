@@ -3,16 +3,19 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 func TestStandaloneManagementAndCredentialFailure(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("HYCODE_CODING_AGENT_DIR", filepath.Join(home, "agent"))
+	t.Setenv("SN_CODE_AGENT_DIR", filepath.Join(home, "agent"))
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	stdin, err := os.Open(os.DevNull)
@@ -38,6 +41,41 @@ func TestStandaloneManagementAndCredentialFailure(t *testing.T) {
 		if _, err = os.Stat(filepath.Join(home, name)); !os.IsNotExist(err) {
 			t.Fatalf("unexpected directory %s", name)
 		}
+	}
+}
+
+func TestJSONStartupFailureHasOneTerminalResult(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SN_CODE_AGENT_DIR", filepath.Join(home, "agent"))
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	var out, stderr bytes.Buffer
+	err = Run(context.Background(), []string{"--mode", "json", "--permissions", "invalid", "task"}, stdin, &out, &stderr)
+	if err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+	var e ai.Event
+	if err = json.Unmarshal(out.Bytes(), &e); err != nil || e.Type != "result" || e.Result.Status != "failed" || e.Result.Error.Phase != "startup" {
+		t.Fatalf("%s %v", out.String(), err)
+	}
+}
+
+func TestDoctorIsOfflineAndDoesNotCreateUserDirectories(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SN_CODE_AGENT_DIR", filepath.Join(home, "absent"))
+	t.Setenv("OPENAI_API_KEY", "")
+	var out bytes.Buffer
+	err := doctor([]string{"--json", "--cwd", home, "--model", "openai/gpt-4.1"}, &out)
+	if err == nil || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "credentials") {
+		t.Fatalf("%s %v", out.String(), err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "absent")); !os.IsNotExist(err) {
+		t.Fatal("doctor wrote user directory")
 	}
 }
 

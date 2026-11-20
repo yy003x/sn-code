@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/config"
-	"github.com/yy003x/hycode/internal/session"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/config"
+	"github.com/yy003x/sn-code/internal/session"
 )
 
 func TestInterruptedToolIsNeverReplayed(t *testing.T) {

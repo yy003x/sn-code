@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/yy003x/hycode/internal/ai"
+	"github.com/yy003x/sn-code/internal/ai"
 )
 
 func TestPersistenceBranchCompactionAndExclusiveResume(t *testing.T) {

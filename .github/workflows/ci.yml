@@ -1,4 +1,4 @@
-name: hycode
+name: sn-code
 on: [push, pull_request]
 jobs:
   check:

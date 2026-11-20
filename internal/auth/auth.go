@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
-	"github.com/yy003x/hycode/internal/ai"
-	"github.com/yy003x/hycode/internal/config"
+	"github.com/yy003x/sn-code/internal/ai"
+	"github.com/yy003x/sn-code/internal/config"
 )
 
 const clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -98,6 +98,16 @@ func (s Store) Status() (map[string]string, error) {
 }
 
 func (s Store) Resolve(ctx context.Context, m ai.Model) (string, string, error) {
+	return s.resolve(ctx, m, true)
+}
+
+// Check 只检查本地凭据和环境引用，不刷新 OAuth，也不发起网络请求。
+func (s Store) Check(m ai.Model) error {
+	_, _, err := s.resolve(context.Background(), m, false)
+	return err
+}
+
+func (s Store) resolve(ctx context.Context, m ai.Model, refresh bool) (string, string, error) {
 	values, err := s.read()
 	if err != nil {
 		return "", "", err
@@ -108,6 +118,9 @@ func (s Store) Resolve(ctx context.Context, m ai.Model) (string, string, error) 
 			return "", "", fmt.Errorf("OAuth for %s is not supported in this Go release", m.Provider)
 		}
 		if c.Expires <= time.Now().Add(time.Minute).UnixMilli() {
+			if !refresh {
+				return "", "", fmt.Errorf("OAuth refresh required for %s; doctor does not contact the provider", m.Provider)
+			}
 			err = s.modify(ctx, func(v map[string]Credential) error {
 				c = v[m.Provider]
 				if c.Expires > time.Now().Add(time.Minute).UnixMilli() {
@@ -148,7 +161,7 @@ func (s Store) Resolve(ctx context.Context, m ai.Model) (string, string, error) 
 		if m.AuthHeader != nil && !*m.AuthHeader {
 			return "", "", nil
 		}
-		return "", "", fmt.Errorf("No API key for %s. Set models.json apiKey or run hycode auth login %s", m.Provider, m.Provider)
+		return "", "", fmt.Errorf("No API key for %s. Set models.json apiKey or run sn-code auth login %s", m.Provider, m.Provider)
 	}
 	account := ""
 	if m.API == "openai-codex-responses" {
@@ -244,7 +257,7 @@ func browserLogin(ctx context.Context, notify func(string)) (Credential, error) 
 	state := base64.RawURLEncoding.EncodeToString(stateBytes)
 	listener, err := net.Listen("tcp", "127.0.0.1:1455")
 	if err != nil {
-		return Credential{}, fmt.Errorf("OAuth callback port 1455 unavailable; use hycode auth login openai-codex --device: %w", err)
+		return Credential{}, fmt.Errorf("OAuth callback port 1455 unavailable; use sn-code auth login openai-codex --device: %w", err)
 	}
 	defer listener.Close()
 	codes := make(chan string, 1)
@@ -272,7 +285,7 @@ func browserLogin(ctx context.Context, notify func(string)) (Credential, error) 
 		case codes <- code:
 		default:
 		}
-		_, _ = io.WriteString(w, "Hycode authorization received. You can close this tab.")
+		_, _ = io.WriteString(w, "sn-code authorization received. You can close this tab.")
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	defer server.Close()
@@ -284,7 +297,7 @@ func browserLogin(ctx context.Context, notify func(string)) (Credential, error) 
 			}
 		}
 	}()
-	values := url.Values{"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "scope": {"openid profile email offline_access"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "code_challenge_method": {"S256"}, "state": {state}, "id_token_add_organizations": {"true"}, "codex_cli_simplified_flow": {"true"}, "originator": {"hycode"}}
+	values := url.Values{"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "scope": {"openid profile email offline_access"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "code_challenge_method": {"S256"}, "state": {state}, "id_token_add_organizations": {"true"}, "codex_cli_simplified_flow": {"true"}, "originator": {"sn-code"}}
 	notify("Open this URL to sign in:\n" + issuer + "/oauth/authorize?" + values.Encode())
 	select {
 	case <-ctx.Done():

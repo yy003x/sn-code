@@ -1,9 +1,9 @@
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0-dev
 
-.PHONY: build test check fmt install catalog
+.PHONY: build test check fmt install catalog release
 
 build:
-	go build -trimpath -ldflags '-X github.com/yy003x/hycode/internal/cli.Version=$(VERSION)' -o build/hycode ./cmd/hycode
+	go build -trimpath -ldflags '-X github.com/yy003x/sn-code/internal/buildinfo.Version=$(VERSION)' -o build/sn-code ./cmd/sn-code
 
 test:
 	go test ./...
@@ -18,6 +18,9 @@ fmt:
 
 install: build
 	sh scripts/install.sh
+
+release:
+	VERSION='$(VERSION)' sh scripts/release.sh
 
 catalog:
 	test -n "$(PI_MODEL_DATA)"

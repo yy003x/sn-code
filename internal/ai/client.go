@@ -28,11 +28,24 @@ type Client struct {
 	HTTP          *http.Client
 	Credentials   Credentials
 	ResolveHeader func(string) (string, error)
+	Timeout       time.Duration
+	IdleTimeout   time.Duration
+	MaxAttempts   int
+	Observe       func(Observation)
 }
 
-func (c *Client) Complete(ctx context.Context, in Request, emit Emit) (Message, error) {
+func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (result Message, resultErr error) {
 	m := in.Model
-	result := Message{Role: "assistant", API: m.API, Provider: m.Provider, Model: m.ID, Timestamp: time.Now().UnixMilli()}
+	result = Message{Role: "assistant", API: m.API, Provider: m.Provider, Model: m.ID, Timestamp: time.Now().UnixMilli()}
+	secrets := []string{}
+	phase := "validation"
+	defer func() {
+		if resultErr != nil {
+			e := ErrorInfo(resultErr, phase)
+			e.Message = SafeText(e.Message, secrets...)
+			resultErr = e
+		}
+	}()
 	if in.MaxTokens == 0 {
 		in.MaxTokens = min(m.MaxTokens, 8192)
 	}
@@ -45,10 +58,13 @@ func (c *Client) Complete(ctx context.Context, in Request, emit Emit) (Message, 
 	if m.API == "anthropic-messages" && m.Reasoning && ValidThinking(in.Thinking) && in.Thinking != "off" && in.MaxTokens <= 1024 {
 		return result, fmt.Errorf("Anthropic thinking requires max output tokens greater than 1024; got %d", in.MaxTokens)
 	}
+	phase = "authentication"
 	key, account, err := c.Credentials(ctx, m)
 	if err != nil {
 		return result, err
 	}
+	secrets = append(secrets, key, account)
+	phase = "validation"
 	var body map[string]any
 	var endpoint string
 	switch m.API {
@@ -90,7 +106,7 @@ func (c *Client) Complete(ctx context.Context, in Request, emit Emit) (Message, 
 	if m.API == "openai-codex-responses" {
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("chatgpt-account-id", account)
-		req.Header.Set("originator", "hycode")
+		req.Header.Set("originator", "sn-code")
 		req.Header.Set("OpenAI-Beta", "responses=experimental")
 		if in.SessionID != "" {
 			req.Header.Set("session-id", in.SessionID)
@@ -103,31 +119,45 @@ func (c *Client) Complete(ctx context.Context, in Request, emit Emit) (Message, 
 				return result, err
 			}
 		}
+		secrets = append(secrets, value)
+		if scheme, token, ok := strings.Cut(value, " "); ok && (strings.EqualFold(scheme, "Bearer") || strings.EqualFold(scheme, "Basic")) {
+			secrets = append(secrets, token)
+		}
 		req.Header.Set(name, value)
 	}
 	client := c.HTTP
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client = defaultHTTP
 	}
+	phase = "request"
 	res, err := client.Do(req)
 	if err != nil {
 		return result, fmt.Errorf("%s request: %w", m.Provider, err)
 	}
 	defer res.Body.Close()
+	idle := c.IdleTimeout
+	if idle <= 0 {
+		idle = 90 * time.Second
+	}
+	bodyReader := idleReader{res.Body, idle}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 8192))
+		b, readErr := io.ReadAll(io.LimitReader(bodyReader, 8192))
+		if readErr != nil {
+			return result, readErr
+		}
 		detail := string(b)
 		if key != "" {
 			detail = strings.ReplaceAll(detail, key, "[redacted]")
 		}
-		return result, fmt.Errorf("%s HTTP %d: %s", m.Provider, res.StatusCode, detail)
+		return result, httpError(m.Provider, res.StatusCode, detail, retryAfter(res.Header.Get("Retry-After")))
 	}
 	emit.Send(Event{Type: "message_start", Message: &result})
 	if !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
 		return result, fmt.Errorf("%s returned %q; streaming SSE response required", m.Provider, res.Header.Get("Content-Type"))
 	}
 	decoder := streamDecoder{message: &result, emit: emit, api: m.API, blocks: map[int]*streamBlock{}}
-	err = readSSE(res.Body, decoder.accept)
+	phase = "stream"
+	err = readSSE(bodyReader, decoder.accept)
 	if err == nil && !decoder.done {
 		err = fmt.Errorf("%s stream ended before completion", m.Provider)
 	}

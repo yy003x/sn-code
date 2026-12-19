@@ -2,7 +2,7 @@
 
 独立的 Go 编程 AI 工具，拥有 TUI、AgentSession、上下文、文件与命令工具、Provider、Skills 和 MCP。行为以固定 Pi 源码基线为参考，见 [UPSTREAM.md](UPSTREAM.md)。
 
-本仓接替 `sn-runtime` 的本地编程助手和编辑器 ACP。外部工具启动、API Profile 调用与文件型执行会话由 `sn-cli` 维护。两个产品独立构建，各自管理配置与凭据；`sn-runtime` 仅作为历史源码参考。
+本仓维护本地编程助手和编辑器 ACP。外部工具启动、API Profile 调用与文件型执行会话由 `sn-cli` 维护。两个产品独立构建，各自管理配置与凭据。
 
 ## 构建与安装
 
@@ -122,7 +122,7 @@ MCP 使用用户目录的 `mcp.json`：
 
 ## 会话与边界
 
-会话保存为用户目录 `sessions/` 下的 JSONL，沿用 Pi v3 的核心消息、模型切换、压缩和分支字段。会话由单进程独占，追加后同步落盘；原始条目不会被压缩删除。恢复时不会自动重放缺少结果的工具调用。旧 Runtime 编程会话使用 `sn-code sessions import <JSONL路径>` 导入；命令检查完整副本、保留会话 ID、分支和原文件。旧 Profile 名可在 `~/.sn/agents/settings.json` 的 `"profiles": {"api-cc":"anthropic/模型ID"}` 中映射到已配置模型，`--profile api-cc` 使用同一映射。外链图片需先转换成内联图片。
+会话保存为用户目录 `sessions/` 下的 JSONL，沿用 Pi v3 的核心消息、模型切换、压缩和分支字段。会话由单进程独占，追加后同步落盘；原始条目不会被压缩删除。恢复时不会自动重放缺少结果的工具调用。模型别名可在 `~/.sn/agents/settings.json` 的 `"profiles": {"api-cc":"anthropic/模型ID"}` 中映射到已配置模型，`--model` 和 `--profile` 都接受别名。
 
 上下文估算包含系统提示和工具 schema，仍是近似 token 估算。压缩用有界分块滚动摘要，省略图片二进制和思考签名、限制工具输出，全部摘要成功后才写入压缩条目。
 

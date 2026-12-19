@@ -18,7 +18,7 @@
 | TS 生态 | 检测配置并报错；可用 --no-extensions 显式忽略 | JS/TS 扩展与 npm 包兼容单独设计 |
 | 服务端 | 本期不实现 | 等产品需求明确后再设计 |
 
-会话兼容只覆盖此表的核心类型。遇到 custom_message、context_edit 等尚未实现语义的内容时，直接拒绝恢复，避免静默丢失上下文。旧 sn-code 将模型记录写成 modelChange.profile，即使也声明 version 3，需要用 sessions import 显式转换后恢复。
+会话兼容只覆盖此表的核心类型。遇到 custom_message、context_edit 等尚未实现语义的内容时，直接拒绝恢复，避免静默丢失上下文。模型切换记录必须带 provider 与 modelId，缺少时拒绝恢复。
 
 压缩依据是当前工作目标、约束、已完成工作、文件变化、验证结果和下一步；保留近期完整工具轮次，历史条目不删除。本地 token 预算估计不是供应商精确 tokenizer。
 

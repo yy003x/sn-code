@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/yy003x/sn-code/internal/cli"
+	"github.com/yy003x/sn-code/internal/interfaces/cli"
 )
 
 func main() {

@@ -18,9 +18,8 @@ Go 核心由本仓独立实现，主要对照：
 
 终端组件使用 Bubble Tea / Bubbles / Lip Gloss。依赖版本固定在 go.mod/go.sum。
 mozi-code 是具体移植问题的第二参考，不是运行依赖，也没有整体导入它的源码。
-sn-runtime 保持原样，不作为 Go sn-code 的依赖。
 
-`internal/config/catalog.json` 由本仓 `cmd/catalog` 从上述 Pi 基线的模型数据生成，包含首版已支持协议的 Anthropic/OpenAI/Codex 模型。普通构建不联网刷新目录。更新目录使用：
+`internal/infrastructure/config/catalog.json` 由本仓 `cmd/catalog` 从上述 Pi 基线的模型数据生成，包含首版已支持协议的 Anthropic/OpenAI/Codex 模型。普通构建不联网刷新目录。更新目录使用：
 
 ```sh
 make catalog PI_MODEL_DATA=/path/to/pi/packages/ai/src/providers/data

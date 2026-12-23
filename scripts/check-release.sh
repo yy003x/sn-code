@@ -14,6 +14,8 @@ os=$(go env GOOS)
 arch=$(go env GOARCH)
 name="sn-code-$version-$os-$arch"
 tar -xzf "$out/$name.tar.gz" -C "$test_root"
-HOME="$test_root" "$test_root/$name/sn-code" --version | grep -F "$version"
-HOME="$test_root" "$test_root/$name/sn-code" --help >/dev/null
-printf '%s\n' 'Release checksums, four targets and native executable passed'
+for bin in sn-code sn-llm; do
+  HOME="$test_root" "$test_root/$name/$bin" --version | grep -F "$version"
+  HOME="$test_root" "$test_root/$name/$bin" --help >/dev/null
+done
+printf '%s\n' 'Release checksums, four targets and native executables passed'

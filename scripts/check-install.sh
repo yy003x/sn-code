@@ -3,24 +3,35 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 test_root=$(mktemp -d)
 trap 'rm -rf "$test_root"' EXIT HUP INT TERM
-mkdir -p "$test_root/prefix/bin" "$test_root/unrelated/bin" "$test_root/symlink/bin"
+mkdir -p "$test_root/prefix/bin"
 PREFIX="$test_root/prefix" sh "$root/scripts/install.sh"
-test ! -L "$test_root/prefix/bin/sn-code"
 PREFIX="$test_root/prefix" sh "$root/scripts/install.sh"
-HOME="$test_root" SN_CODE_AGENT_DIR="$test_root/agent" "$test_root/prefix/bin/sn-code" --help >/dev/null
-printf '%s\n' 'unrelated command' > "$test_root/unrelated/bin/sn-code"
-if PREFIX="$test_root/unrelated" sh "$root/scripts/install.sh" >/dev/null 2>&1; then
-  printf '%s\n' 'Installer replaced an unrelated command' >&2
-  exit 1
-fi
-test "$(cat "$test_root/unrelated/bin/sn-code")" = 'unrelated command'
-ln -s "$test_root/unrelated/bin/sn-code" "$test_root/symlink/bin/sn-code"
-if PREFIX="$test_root/symlink" sh "$root/scripts/install.sh" >/dev/null 2>&1; then
-  printf '%s\n' 'Installer replaced a symlink' >&2
-  exit 1
-fi
-test -L "$test_root/symlink/bin/sn-code"
-test "$(cat "$test_root/unrelated/bin/sn-code")" = 'unrelated command'
+for bin in sn-code sn-llm; do
+  test ! -L "$test_root/prefix/bin/$bin"
+  HOME="$test_root" SN_CODE_AGENT_DIR="$test_root/agent" "$test_root/prefix/bin/$bin" --help >/dev/null
+done
+
+# 任一目标是无关文件或软链接时，两个命令都不安装，原有文件保持不变。
+for bin in sn-code sn-llm; do
+  unrelated="$test_root/unrelated-$bin"
+  symlink="$test_root/symlink-$bin"
+  mkdir -p "$unrelated/bin" "$symlink/bin"
+  printf '%s\n' 'unrelated command' > "$unrelated/bin/$bin"
+  if PREFIX="$unrelated" sh "$root/scripts/install.sh" >/dev/null 2>&1; then
+    printf 'Installer replaced an unrelated %s\n' "$bin" >&2
+    exit 1
+  fi
+  test "$(cat "$unrelated/bin/$bin")" = 'unrelated command'
+  test "$(find "$unrelated/bin" -mindepth 1 | wc -l | tr -d ' ')" = 1
+  ln -s "$unrelated/bin/$bin" "$symlink/bin/$bin"
+  if PREFIX="$symlink" sh "$root/scripts/install.sh" >/dev/null 2>&1; then
+    printf 'Installer replaced a symlinked %s\n' "$bin" >&2
+    exit 1
+  fi
+  test -L "$symlink/bin/$bin"
+  test "$(find "$symlink/bin" -mindepth 1 | wc -l | tr -d ' ')" = 1
+  test "$(cat "$unrelated/bin/$bin")" = 'unrelated command'
+done
 test ! -e "$test_root/.sn"
 test ! -e "$test_root/.pi"
-printf '%s\n' 'Install: fresh installation, idempotence, executable isolation and collision protection passed'
+printf '%s\n' 'Install: fresh installation, idempotence, executable isolation and collision protection passed for sn-code and sn-llm'

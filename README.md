@@ -2,7 +2,7 @@
 
 独立的 Go 编程 AI 工具，拥有 TUI、AgentSession、上下文、文件与命令工具、Provider、Skills 和 MCP。行为以固定 Pi 源码基线为参考，见 [UPSTREAM.md](UPSTREAM.md)。
 
-本仓维护本地编程助手和编辑器 ACP。外部工具启动、API Profile 调用与文件型执行会话由 `sn-cli` 维护。两个产品独立构建，各自管理配置与凭据。
+本仓构建两个命令：`sn-code` 提供 TUI 和基于 Pi 改造的编程 Agent（print、JSON 事件流、ACP 都是 Agent 入口）；`sn-llm` 直接调用模型 API，见 [sn-llm 使用说明](docs/llm.md)。两者共用同一套 Provider 协议适配、模型配置与凭据，一起安装。外部 CLI 工具的启动和会话控制由 `sn-cli` 维护，与本仓独立构建，各自管理配置与凭据。
 
 ## 构建与安装
 
@@ -15,11 +15,11 @@ make install
 sn-code
 ```
 
-默认安装独立二进制到 `~/.local/bin/sn-code`，可用 `PREFIX=/some/prefix make install` 改变位置。安装器支持首次安装和更新本产品的 Go 二进制；拒绝覆盖其他命令或软链接，不改动配置和凭据。
+默认安装独立二进制到 `~/.local/bin/sn-code` 与 `~/.local/bin/sn-llm`，可用 `PREFIX=/some/prefix make install` 改变位置。安装器支持首次安装和更新本产品的 Go 二进制；任一目标是其他命令或软链接时两个都不安装，不改动配置和凭据。
 
 升级时更新本仓源码并再次执行 `make install`。`sn-code update` 提供操作提示，不调用 Pi 升级器。
 
-`make release VERSION=0.2.0` 生成 macOS/Linux × arm64/amd64 的独立归档及 SHA-256 `checksums.txt`，输出到 `release/0.2.0/`；`VERSION=0.2.0 sh scripts/check-release.sh` 校验全部归档并运行本机目标。下载后先核对校验和，再解压安装其中的二进制。推送 `v*` 版本标签的工作流构建并创建 GitHub draft release；本地构建不会提交、推送或发布。各平台归档可以跨平台构建，执行验证只覆盖当前主机目标。
+`make release VERSION=0.2.0` 生成 macOS/Linux × arm64/amd64 的独立归档（每个归档含 sn-code 与 sn-llm）及 SHA-256 `checksums.txt`，输出到 `release/0.2.0/`；`VERSION=0.2.0 sh scripts/check-release.sh` 校验全部归档并运行本机目标。下载后先核对校验和，再解压安装其中的二进制。推送 `v*` 版本标签的工作流构建并创建 GitHub draft release；本地构建不会提交、推送或发布。各平台归档可以跨平台构建，执行验证只覆盖当前主机目标。
 
 ## 使用
 
@@ -30,6 +30,7 @@ sn-code --model openai/gpt-4.1
 sn-code --print "解释当前目录的项目结构"
 sn-code --mode json "检查当前代码"     # JSONL 事件流
 sn-code acp                           # 编辑器 ACP v1，经标准输入输出通信
+sn-llm --model openai/gpt-4.1 "问题"   # 单次模型 API 调用，不执行工具，见 docs/llm.md
 sn-code --resume list                 # 打开交互会话选择器
 sn-code --continue                    # 恢复当前目录最近会话
 sn-code --resume <session-id-or-path>
@@ -71,7 +72,7 @@ TUI 中输入 `!命令` 可直接执行 shell，结果写入当前会话；运�
 
 保存为用户目录的 `models.json`，设置 `MY_API_KEY` 后运行 `sn-code --model my-api/your-model`。支持 `anthropic-messages`、`openai-completions`、`openai-responses`、`openai-codex-responses`。Anthropic 的 baseUrl 可包含 `/v1`，不会重复追加。
 
-内置 Anthropic/OpenAI/Codex 模型来自随仓静态目录。支持 provider 的 `baseUrl`、`headers`、`authHeader`、`modelOverrides`，以及模型的 `api`、`reasoning`、`input`、`contextWindow`、`maxTokens`。Shell 配置求值（`!command`）暂不支持，使用环境变量引用。
+内置 Anthropic/OpenAI/Codex 模型来自随仓静态目录。支持 provider 的 `baseUrl`、`headers`、`authHeader`、`modelOverrides`，以及模型的 `api`、`reasoning`、`input`、`contextWindow`、`maxTokens`。只支持整包响应的网关可在 provider 或模型上设置 `"compat": {"supportsStreaming": false}`（Codex Responses 除外）。Shell 配置求值（`!command`）暂不支持，使用环境变量引用。
 
 ```sh
 sn-code auth login openai-codex           # 浏览器登录，本机 1455 回调
@@ -132,7 +133,7 @@ MCP 使用用户目录的 `mcp.json`：
 
 首版以当前日常使用为范围；明确暂缓项见 [功能对照](docs/compatibility.md)。已配置但不支持的执行能力会明确报错，不会伪装成执行成功。
 
-与 sn-cli 配合只需 `{"command":"sn-code","execArgs":["--print"]}`。两仓没有源码、配置或持久化依赖，后续 harness 集成另行设计。
+sn-cli 以普通 CLI Profile 启动本仓命令，例如 Agent 任务 `{"command":"sn-code","execArgs":["--print"]}`、单次 API 调用 `{"command":"sn-llm","execArgs":[]}`。两仓没有源码、配置或持久化依赖；原 sn-cli API Profile 的迁移见 [sn-llm 使用说明](docs/llm.md#从-sn-cli-api-profile-迁移)。
 
 ## 开发验证
 

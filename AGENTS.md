@@ -4,6 +4,9 @@
 遇到具体 Go 移植问题可参考 mozi-code，不整体搬入它的其他产品和服务层。
 独立管理配置、认证和会话。
 TUI、ACP、print 和 JSON 复用 internal/application/agent 的同一个 AgentSession，不建立第二套循环。
+本仓构建两个命令：sn-code 只提供 TUI 与 Agent；sn-llm（cmd/sn-llm → interfaces/llm → application/call）只发单次模型请求，不执行工具、不写会话，不得引用 Agent、TUI、MCP 或工具包。
+两者只经 internal/infrastructure/ai 的 Client.Complete 请求模型，客户端由 auth.Store.Client() 统一装配，共用 ~/.sn/agents 的模型配置与凭据；协议适配不在入口或用例层重复实现。
+sn-cli 只以外部命令启动本仓命令。
 核心运行不依赖 Node；TS 扩展兼容、完整 Pi RPC/SDK、server 本期不实现。
 用户目录为 ~/.sn/agents，可由 SN_CODE_AGENT_DIR 覆盖。
 项目 MCP 必须显式信任；凭据只归本产品所有，不进入源码、日志或发布包。

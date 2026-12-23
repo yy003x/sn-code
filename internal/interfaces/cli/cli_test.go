@@ -90,4 +90,12 @@ func TestInterspersedFlagsAndRejectedModes(t *testing.T) {
 	if _, err = parse([]string{"--resume", "x", "--no-session"}); err == nil {
 		t.Fatal("contradictory persistence accepted")
 	}
+	// 旧的 sn-code call 写法不能落入 Agent 提示词。
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SN_CODE_AGENT_DIR", t.TempDir())
+	var out, stderr strings.Builder
+	err = Run(context.Background(), []string{"call", "--model", "x/y", "hi"}, nil, &out, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "sn-llm") || out.Len() != 0 {
+		t.Fatalf("call guard: %v %q", err, out.String())
+	}
 }

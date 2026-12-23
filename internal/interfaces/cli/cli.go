@@ -23,6 +23,7 @@ import (
 	"github.com/yy003x/sn-code/internal/infrastructure/session"
 	"github.com/yy003x/sn-code/internal/infrastructure/tools"
 	"github.com/yy003x/sn-code/internal/interfaces/acp"
+	"github.com/yy003x/sn-code/internal/interfaces/promptarg"
 	"github.com/yy003x/sn-code/internal/interfaces/tui"
 	"golang.org/x/term"
 )
@@ -39,6 +40,8 @@ Usage:
   sn-code sessions repair <path> [--apply]  Preview/apply tail repair with backup
   sn-code doctor [--json] [--model <id>] [--cwd <dir>]  Offline readiness checks
 
+Direct model API calls without tools: sn-llm --help
+
 Options:
   -p, --print                   Noninteractive task; stdin can provide the prompt
   --model <provider/id>          Select a model from the built-in/custom catalog
@@ -46,7 +49,7 @@ Options:
   --list-models [filter]         List models without calling any provider
   --mode text|json               Text result or structured event stream
   --thinking <level>             off|minimal|low|medium|high|xhigh|max
-  --max-tokens <n>               Maximum model output tokens
+  --max-tokens <n>               Maximum model output tokens (not for Codex Responses)
   --max-turns <n>                Maximum model turns per task (default 64)
   --max-tool-calls <n>           Tool call budget per task (default 100)
   --timeout <duration>          Task deadline (default 30m)
@@ -275,6 +278,10 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 	if len(args) > 0 && args[0] == "update" {
 		return fmt.Errorf("sn-code is installed from Go source; update the checkout and run make install")
 	}
+	// 直接模型调用已拆为独立命令 sn-llm；旧写法若落入提示词会启动带工具的 Agent，因此显式拒绝。
+	if len(args) > 0 && args[0] == "call" {
+		return fmt.Errorf("direct model API calls moved to sn-llm (installed with sn-code); run sn-llm --help")
+	}
 	if len(args) > 0 && args[0] == "sessions" {
 		if len(args) > 1 {
 			// 单独的 --apply 不是合法路径；漏写 path 时直接给出用法错误。
@@ -410,11 +417,11 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 			}
 		}
 	}
-	a.CustomPrompt, err = promptText(o.system, c.CWD)
+	a.CustomPrompt, err = promptarg.Text(o.system, c.CWD)
 	if err != nil {
 		return err
 	}
-	a.AppendPrompt, err = promptText(o.append, c.CWD)
+	a.AppendPrompt, err = promptarg.Text(o.append, c.CWD)
 	if err != nil {
 		return err
 	}
@@ -444,7 +451,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 	}
 	var prompts []string
 	for _, p := range o.prompts {
-		p, err = promptText(p, c.CWD)
+		p, err = promptarg.Text(p, c.CWD)
 		if err != nil {
 			return err
 		}
@@ -504,32 +511,6 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		_, err = fmt.Fprintln(stdout, answer.Text())
 	}
 	return err
-}
-
-func promptText(value, cwd string) (string, error) {
-	if !strings.HasPrefix(value, "@") {
-		return value, nil
-	}
-	path := config.ExpandPath(strings.TrimPrefix(value, "@"))
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(cwd, path)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, (2<<20)+1))
-	if err != nil {
-		return "", err
-	}
-	if len(b) > 2<<20 {
-		return "", fmt.Errorf("prompt file exceeds 2 MiB: %s", path)
-	}
-	if strings.ContainsRune(string(b), 0) {
-		return "", fmt.Errorf("prompt attachment is binary; ask the read tool to inspect %s", path)
-	}
-	return string(b), nil
 }
 
 func runAuth(ctx context.Context, args []string, out io.Writer) error {

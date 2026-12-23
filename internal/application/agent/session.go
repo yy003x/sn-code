@@ -43,8 +43,7 @@ func New(c *config.Config, model ai.Model, store *session.Store, noSkills bool) 
 	if err != nil {
 		return nil, err
 	}
-	authStore := auth.Store{Dir: c.Dir}
-	return &Session{Config: c, Model: model, Store: store, Resources: r, Tools: t, Client: &ai.Client{Credentials: authStore.Resolve, ResolveHeader: config.ResolveValue}, Thinking: c.Settings.Thinking, MaxTurns: 64, MaxToolCalls: 100, Timeout: 30 * time.Minute, NoSkills: noSkills}, nil
+	return &Session{Config: c, Model: model, Store: store, Resources: r, Tools: t, Client: auth.Store{Dir: c.Dir}.Client(), Thinking: c.Settings.Thinking, MaxTurns: 64, MaxToolCalls: 100, Timeout: 30 * time.Minute, NoSkills: noSkills}, nil
 }
 
 func (s *Session) request(messages []ai.Message) ai.Request {

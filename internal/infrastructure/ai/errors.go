@@ -1,7 +1,9 @@
 package ai
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -34,7 +36,7 @@ func ErrorInfo(err error, phase string) *Error {
 	}
 	e := &Error{Code: "execution_failed", Phase: phase, Message: err.Error(), cause: err}
 	switch phase {
-	case "stream":
+	case "stream", "response":
 		e.Code = "protocol_error"
 	case "authentication":
 		e.Code = "authentication_failed"
@@ -81,6 +83,42 @@ func SafeText(s string, secrets ...string) string {
 		}
 	}
 	return s
+}
+
+// 先解码再脱敏，避免 JSON 转义隐藏凭据，也避免直接替换原始字节破坏 JSON。
+func safeErrorBody(data []byte, secrets []string) []byte {
+	if !json.Valid(data) {
+		return []byte(SafeText(string(data), secrets...))
+	}
+	var body any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		return []byte(`"[redacted]"`)
+	}
+	var redact func(any) any
+	redact = func(v any) any {
+		switch x := v.(type) {
+		case string:
+			return SafeText(x, secrets...)
+		case []any:
+			for i, item := range x {
+				x[i] = redact(item)
+			}
+		case map[string]any:
+			clean := make(map[string]any, len(x))
+			for key, item := range x {
+				clean[SafeText(key, secrets...)] = redact(item)
+			}
+			return clean
+		}
+		return v
+	}
+	b, err := json.Marshal(redact(body))
+	if err != nil {
+		return []byte(`"[redacted]"`)
+	}
+	return b
 }
 
 func httpError(provider string, status int, detail string, retryAfter int64) *Error {

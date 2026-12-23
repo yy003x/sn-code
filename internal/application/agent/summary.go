@@ -69,7 +69,10 @@ func (s *Session) summarize(ctx context.Context, messages []ai.Message, previous
 			return "", fmt.Errorf("summary input budget is too small; shorten compaction instructions or select a larger context model")
 		}
 		chunk := prefix(remaining, available)
-		req := ai.Request{Model: s.Model, System: "You produce faithful coding-session summaries.", Messages: []ai.Message{ai.Text("user", intro+chunk)}, Thinking: "off", MaxTokens: output, SessionID: s.Store.Header.ID}
+		req := ai.Request{Model: s.Model, System: "You produce faithful coding-session summaries.", Messages: []ai.Message{ai.Text("user", intro+chunk)}, Thinking: "off", SessionID: s.Store.Header.ID}
+		if s.Model.SupportsMaxTokens() {
+			req.MaxTokens = output
+		}
 		answer, err := s.Client.Complete(ctx, req, nil)
 		emit.Send(ai.Event{Type: "usage", Usage: &answer.Usage})
 		if err != nil {

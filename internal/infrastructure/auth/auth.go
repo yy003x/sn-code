@@ -97,6 +97,12 @@ func (s Store) Status() (map[string]string, error) {
 	return result, nil
 }
 
+// Client 是 Agent 与 sn-llm 共用的模型客户端装配点：凭据与请求头引用都从本产品的配置解析，
+// 两个入口对同一模型的认证行为因此保持一致。调用方只设置时限、重试和观测等传输参数。
+func (s Store) Client() *ai.Client {
+	return &ai.Client{Credentials: s.Resolve, ResolveHeader: config.ResolveValue}
+}
+
 func (s Store) Resolve(ctx context.Context, m ai.Model) (string, string, error) {
 	return s.resolve(ctx, m, true)
 }

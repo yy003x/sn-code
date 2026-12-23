@@ -12,7 +12,23 @@ import (
 	"time"
 )
 
-var defaultHTTP = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+const defaultIdleTimeout = 90 * time.Second
+
+var (
+	streamHTTP = newHTTPClient(60 * time.Second)
+	wholeHTTP  = newHTTPClient(defaultIdleTimeout)
+)
+
+func newHTTPClient(headerTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: headerTimeout,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
 
 type Observation struct {
 	RequestID  string `json:"requestId"`

@@ -20,6 +20,23 @@ type Request struct {
 	Thinking  string
 	MaxTokens int
 	SessionID string
+	// 以下生成参数供直接调用使用；为空时请求体与智能体原有行为一致。
+	Temperature *float64
+	TopP        *float64
+	Stop        []string
+	// NoStream 让本次请求使用整包响应；模型配置 compat.supportsStreaming=false 时同样生效。
+	NoStream bool
+	// ExtraBody 合入请求体顶层，承载厂商特有参数；不能覆盖 sn-code 已设置或会改变会话语义的字段。
+	ExtraBody map[string]json.RawMessage
+	// Wire 非空时记录最后一次尝试的请求体与原始响应，供调用方原样输出。
+	Wire *Wire
+}
+
+// Wire 只在调用方显式要求时记录；SSE 响应按事件逐条保存，非流式响应保存单个 JSON。
+type Wire struct {
+	Request  json.RawMessage   `json:"request"`
+	Response []json.RawMessage `json:"response"`
+	Stream   bool              `json:"stream"`
 }
 
 type Credentials func(context.Context, Model) (key, account string, err error)
@@ -34,6 +51,9 @@ type Client struct {
 	Observe       func(Observation)
 }
 
+// 非流式响应体的读取上限，防止异常网关返回无界内容。
+const maxResponseBytes = 64 << 20
+
 func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (result Message, resultErr error) {
 	m := in.Model
 	result = Message{Role: "assistant", API: m.API, Provider: m.Provider, Model: m.ID, Timestamp: time.Now().UnixMilli()}
@@ -46,6 +66,13 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 			resultErr = e
 		}
 	}()
+	if in.Wire != nil {
+		*in.Wire = Wire{}
+	}
+	// 填充默认预算前校验，区分显式上限和协议自身的默认行为。
+	if err := validateOptions(in); err != nil {
+		return result, err
+	}
 	if in.MaxTokens == 0 {
 		in.MaxTokens = min(m.MaxTokens, 8192)
 	}
@@ -57,6 +84,10 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 	}
 	if m.API == "anthropic-messages" && m.Reasoning && ValidThinking(in.Thinking) && in.Thinking != "off" && in.MaxTokens <= 1024 {
 		return result, fmt.Errorf("Anthropic thinking requires max output tokens greater than 1024; got %d", in.MaxTokens)
+	}
+	stream := m.Streaming() && !in.NoStream
+	if !stream && m.API == "openai-codex-responses" {
+		return result, fmt.Errorf("Codex Responses requires streaming responses")
 	}
 	phase = "authentication"
 	key, account, err := c.Credentials(ctx, m)
@@ -83,16 +114,27 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 	default:
 		return result, fmt.Errorf("unsupported API %q", m.API)
 	}
+	if err := applyOptions(body, in, stream); err != nil {
+		return result, err
+	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return result, err
+	}
+	if in.Wire != nil {
+		in.Wire.Request = encoded
+		in.Wire.Stream = stream
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return result, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 	if m.AuthHeader == nil || *m.AuthHeader {
 		if m.API == "anthropic-messages" {
 			req.Header.Set("x-api-key", key)
@@ -125,9 +167,22 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 		}
 		req.Header.Set(name, value)
 	}
+	idle := c.IdleTimeout
+	if idle <= 0 {
+		idle = defaultIdleTimeout
+	}
 	client := c.HTTP
 	if client == nil {
-		client = defaultHTTP
+		// 整包网关可能生成完才发响应头。首包等待也受空闲时限和总调用 context 约束。
+		switch {
+		case stream:
+			client = streamHTTP
+		case idle == defaultIdleTimeout:
+			client = wholeHTTP
+		default:
+			client = newHTTPClient(idle)
+			defer client.CloseIdleConnections()
+		}
 	}
 	phase = "request"
 	res, err := client.Do(req)
@@ -135,31 +190,50 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 		return result, fmt.Errorf("%s request: %w", m.Provider, err)
 	}
 	defer res.Body.Close()
-	idle := c.IdleTimeout
-	if idle <= 0 {
-		idle = 90 * time.Second
-	}
 	bodyReader := idleReader{res.Body, idle}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		b, readErr := io.ReadAll(io.LimitReader(bodyReader, 8192))
 		if readErr != nil {
 			return result, readErr
 		}
-		detail := string(b)
-		if key != "" {
-			detail = strings.ReplaceAll(detail, key, "[redacted]")
-		}
-		return result, httpError(m.Provider, res.StatusCode, detail, retryAfter(res.Header.Get("Retry-After")))
+		b = safeErrorBody(b, secrets)
+		in.Wire.capture(b)
+		return result, httpError(m.Provider, res.StatusCode, string(b), retryAfter(res.Header.Get("Retry-After")))
 	}
 	emit.Send(Event{Type: "message_start", Message: &result})
-	if !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
-		return result, fmt.Errorf("%s returned %q; streaming SSE response required", m.Provider, res.Header.Get("Content-Type"))
-	}
 	decoder := streamDecoder{message: &result, emit: emit, api: m.API, blocks: map[int]*streamBlock{}}
-	phase = "stream"
-	err = readSSE(bodyReader, decoder.accept)
-	if err == nil && !decoder.done {
-		err = fmt.Errorf("%s stream ended before completion", m.Provider)
+	// 部分网关以 HTTP 200 返回协议错误，整包和 SSE 错误事件都可能回显认证信息。
+	capture := func(data []byte, decodeErr error) error {
+		if in.Wire != nil && decodeErr != nil {
+			data = safeErrorBody(data, secrets)
+		}
+		in.Wire.capture(data)
+		return decodeErr
+	}
+	if stream {
+		if !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
+			return result, fmt.Errorf("%s returned %q; streaming SSE response required", m.Provider, res.Header.Get("Content-Type"))
+		}
+		phase = "stream"
+		err = readSSE(bodyReader, func(data []byte) error {
+			return capture(data, decoder.accept(data))
+		})
+		if err == nil && !decoder.done {
+			err = fmt.Errorf("%s stream ended before completion", m.Provider)
+		}
+	} else {
+		if strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
+			return result, fmt.Errorf("%s returned an SSE stream for a non-streaming request", m.Provider)
+		}
+		phase = "response"
+		var b []byte
+		b, err = io.ReadAll(io.LimitReader(bodyReader, maxResponseBytes+1))
+		if err == nil && len(b) > maxResponseBytes {
+			err = fmt.Errorf("%s response exceeds %d bytes", m.Provider, maxResponseBytes)
+		}
+		if err == nil {
+			err = capture(b, decoder.complete(b))
+		}
 	}
 	if err == nil {
 		err = decoder.finish()
@@ -169,6 +243,14 @@ func (c *Client) completeAttempt(ctx context.Context, in Request, emit Emit) (re
 	}
 	emit.Send(Event{Type: "message_end", Message: &result})
 	return result, nil
+}
+
+// capture 只保存合法 JSON；SSE 的 [DONE] 等控制行不属于响应内容。
+func (w *Wire) capture(data []byte) {
+	if w == nil || !json.Valid(data) {
+		return
+	}
+	w.Response = append(w.Response, append(json.RawMessage(nil), data...))
 }
 
 func joinEndpoint(base, suffix string) string {
@@ -217,224 +299,4 @@ func schema(t Tool) any {
 	var value any
 	_ = json.Unmarshal(t.Parameters, &value)
 	return value
-}
-
-func anthropicRequest(r Request) map[string]any {
-	var messages []map[string]any
-	for _, m := range r.Messages {
-		var blocks []any
-		role := m.Role
-		if role == "toolResult" {
-			role = "user"
-			blocks = []any{map[string]any{"type": "tool_result", "tool_use_id": m.ToolCallID, "content": anthropicContent(m.Content), "is_error": m.IsError}}
-		} else {
-			for _, b := range m.Content {
-				switch b.Type {
-				case "text":
-					if b.Text != "" {
-						blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
-					}
-				case "image":
-					blocks = append(blocks, map[string]any{"type": "image", "source": map[string]string{"type": "base64", "media_type": b.MimeType, "data": b.Data}})
-				case "toolCall":
-					var args any
-					_ = json.Unmarshal(b.Arguments, &args)
-					blocks = append(blocks, map[string]any{"type": "tool_use", "id": b.ID, "name": b.Name, "input": args})
-				case "thinking":
-					if b.Signature != "" && m.Provider == r.Model.Provider {
-						blocks = append(blocks, map[string]any{"type": "thinking", "thinking": b.Thinking, "signature": b.Signature})
-					}
-				}
-			}
-		}
-		if len(blocks) == 0 {
-			continue
-		}
-		if len(messages) > 0 && messages[len(messages)-1]["role"] == role {
-			last := messages[len(messages)-1]
-			last["content"] = append(last["content"].([]any), blocks...)
-		} else {
-			messages = append(messages, map[string]any{"role": role, "content": blocks})
-		}
-	}
-	tools := []any{}
-	for _, t := range r.Tools {
-		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema(t)})
-	}
-	body := map[string]any{"model": r.Model.ID, "system": r.System, "messages": messages, "max_tokens": r.MaxTokens, "stream": true}
-	if len(tools) > 0 {
-		body["tools"] = tools
-	}
-	if r.Thinking != "" && r.Thinking != "off" && r.Model.Reasoning {
-		budget := map[string]int{"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 32768}[r.Thinking]
-		if budget > 0 {
-			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": min(budget, max(1024, r.MaxTokens-1024))}
-		}
-	}
-	return body
-}
-
-func anthropicContent(blocks []Block) []any {
-	var result []any
-	for _, b := range blocks {
-		if b.Type == "text" {
-			result = append(result, map[string]string{"type": "text", "text": b.Text})
-		} else if b.Type == "image" {
-			result = append(result, map[string]any{"type": "image", "source": map[string]string{"type": "base64", "media_type": b.MimeType, "data": b.Data}})
-		}
-	}
-	return result
-}
-
-func completionRequest(r Request) map[string]any {
-	messages := []any{map[string]any{"role": "system", "content": r.System}}
-	for i := 0; i < len(r.Messages); i++ {
-		m := r.Messages[i]
-		if m.Role == "toolResult" {
-			var images []any
-			for ; i < len(r.Messages) && r.Messages[i].Role == "toolResult"; i++ {
-				result := r.Messages[i]
-				text := result.Text()
-				if text == "" {
-					text = "(see attached image or empty tool output)"
-				}
-				messages = append(messages, map[string]any{"role": "tool", "tool_call_id": result.ToolCallID, "content": text})
-				for _, b := range result.Content {
-					if b.Type == "image" {
-						images = append(images, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:" + b.MimeType + ";base64," + b.Data}})
-					}
-				}
-			}
-			i--
-			// Chat Completions 的 tool 消息不接收图片；先补齐全部结果，再发送图片用户消息。
-			if len(images) > 0 {
-				messages = append(messages, map[string]any{"role": "user", "content": images})
-			}
-			continue
-		}
-		var content []any
-		var calls []any
-		for _, b := range m.Content {
-			switch b.Type {
-			case "text":
-				content = append(content, map[string]string{"type": "text", "text": b.Text})
-			case "image":
-				content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:" + b.MimeType + ";base64," + b.Data}})
-			case "toolCall":
-				calls = append(calls, map[string]any{"id": b.ID, "type": "function", "function": map[string]string{"name": b.Name, "arguments": string(b.Arguments)}})
-			}
-		}
-		entry := map[string]any{"role": m.Role, "content": content}
-		if len(calls) > 0 {
-			entry["tool_calls"] = calls
-		}
-		messages = append(messages, entry)
-	}
-	body := map[string]any{"model": r.Model.ID, "messages": messages, "stream": true, "stream_options": map[string]bool{"include_usage": true}}
-	tokenField := "max_tokens"
-	if v, ok := r.Model.Compat["maxTokensField"].(string); ok && v != "" {
-		tokenField = v
-	}
-	body[tokenField] = r.MaxTokens
-	var tools []any
-	for _, t := range r.Tools {
-		tools = append(tools, map[string]any{"type": "function", "function": map[string]any{"name": t.Name, "description": t.Description, "parameters": schema(t)}})
-	}
-	if len(tools) > 0 {
-		body["tools"] = tools
-	}
-	if r.Model.Reasoning && r.Thinking != "" && r.Thinking != "off" {
-		body["reasoning_effort"] = r.Thinking
-	}
-	if v, ok := r.Model.Compat["supportsUsageInStreaming"].(bool); ok && !v {
-		delete(body, "stream_options")
-	}
-	return body
-}
-
-func responsesRequest(r Request) map[string]any {
-	var input []any
-	for _, m := range r.Messages {
-		if m.Role == "toolResult" {
-			var output any = m.Text()
-			var parts []any
-			if m.Text() != "" {
-				parts = append(parts, map[string]string{"type": "input_text", "text": m.Text()})
-			}
-			hasImage := false
-			for _, b := range m.Content {
-				if b.Type == "image" {
-					hasImage = true
-					parts = append(parts, map[string]string{"type": "input_image", "detail": "auto", "image_url": "data:" + b.MimeType + ";base64," + b.Data})
-				}
-			}
-			if hasImage {
-				output = parts
-			}
-			input = append(input, map[string]any{"type": "function_call_output", "call_id": m.ToolCallID, "output": output})
-			continue
-		}
-		var content []any
-		flush := func() {
-			if len(content) > 0 {
-				input = append(input, map[string]any{"type": "message", "role": m.Role, "content": content})
-				content = nil
-			}
-		}
-		for _, b := range m.Content {
-			switch b.Type {
-			case "text":
-				kind := "input_text"
-				if m.Role == "assistant" {
-					kind = "output_text"
-				}
-				content = append(content, map[string]string{"type": kind, "text": b.Text})
-			case "image":
-				content = append(content, map[string]string{"type": "input_image", "image_url": "data:" + b.MimeType + ";base64," + b.Data})
-			case "toolCall":
-				flush()
-				input = append(input, map[string]string{"type": "function_call", "call_id": b.ID, "name": b.Name, "arguments": string(b.Arguments)})
-			case "thinking":
-				if b.Signature != "" && m.Provider == r.Model.Provider {
-					flush()
-					var item map[string]any
-					if json.Unmarshal([]byte(b.Signature), &item) == nil {
-						input = append(input, item)
-					}
-				}
-			}
-		}
-		flush()
-	}
-	body := map[string]any{"model": r.Model.ID, "instructions": r.System, "input": input, "stream": true, "store": false, "max_output_tokens": r.MaxTokens}
-	var tools []any
-	for _, t := range r.Tools {
-		tools = append(tools, map[string]any{"type": "function", "name": t.Name, "description": t.Description, "parameters": schema(t), "strict": false})
-	}
-	if len(tools) > 0 {
-		body["tools"] = tools
-		body["tool_choice"] = "auto"
-	}
-	if r.Model.Reasoning {
-		effort := r.Thinking
-		if effort == "" || effort == "off" {
-			effort = "none"
-		}
-		if mapped, ok := r.Model.ThinkingLevelMap[r.Thinking]; ok {
-			if mapped == nil {
-				effort = ""
-			} else {
-				effort = *mapped
-			}
-		}
-		if effort != "" {
-			body["reasoning"] = map[string]string{"effort": effort, "summary": "auto"}
-		}
-		body["include"] = []string{"reasoning.encrypted_content"}
-	}
-	if r.Model.API == "openai-codex-responses" {
-		delete(body, "max_output_tokens")
-		body["prompt_cache_key"] = r.SessionID
-	}
-	return body
 }
